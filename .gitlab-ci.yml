@@ -1,0 +1,292 @@
+# GitLab CI/CD 配置说明
+# 
+# 各阶段在不同分支的运行情况：
+# 
+# ┌─────────────┬──────────┬──────────┬──────────┐
+# │   阶段      │  main    │ develop  │ 其他分支  │
+# ├─────────────┼──────────┼──────────┼──────────┤
+# │ build       │    ✓     │    ✓     │    ✓     │
+# │ test        │    ✓     │    ✓     │    ✓     │
+# │ docker:build│    ✓     │    ✓     │    ✗     │
+# │ deploy:dev  │    ✗     │    ✓     │    ✗     │
+# │ deploy:prod │    ✓     │    ✗     │    ✗     │
+# └─────────────┴──────────┴──────────┴──────────┘
+# 
+# 说明：
+# - build/test: 所有分支都运行
+# - docker:build: 仅在 main, master, develop 运行
+# - deploy:development: 仅在 develop 运行，只部署到第一台服务器
+# - deploy:production: 仅在 main 和 master 运行，部署到所有服务器
+
+stages:
+  - build
+  - test
+  - docker-build
+  - deploy-development
+  - deploy-production
+
+variables:
+  NODE_VERSION: "22"
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  APP_PORT: "7079"
+  CONTAINER_NAME: "fronted-old-app"
+
+build:
+  stage: build
+  image: node:${NODE_VERSION}-alpine
+  script:
+    - |
+      if [ ! -f package-lock.json ]; then
+        npm install
+      else
+        npm ci || npm install
+      fi
+    - npm run build
+  artifacts:
+    paths:
+      - .next/  # 只保留构建产物，node_modules 太大且 test 阶段可以重新安装
+    expire_in: 1 hour
+    when: on_success
+  only:
+    - branches
+
+test:
+  stage: test
+  image: node:${NODE_VERSION}-alpine
+  needs:
+    - job: build
+      artifacts: true
+  before_script:
+    - apk add --no-cache curl netstat-nat 2>/dev/null || apk add --no-cache curl 2>/dev/null || true
+    - |
+      # 如果 artifacts 不存在，重新构建（处理 artifacts 下载失败的情况）
+      if [ ! -d ".next" ]; then
+        echo "⚠️  构建产物不存在，重新构建..."
+        if [ ! -f package-lock.json ]; then
+          npm install
+        else
+          npm ci || npm install
+        fi
+        npm run build
+      else
+        echo "✓ 构建产物检查通过"
+      fi
+      # 重新安装依赖（artifacts 中不包含 node_modules，减少下载大小）
+      if [ ! -d "node_modules" ]; then
+        echo "📦 安装依赖..."
+        npm ci || npm install
+      fi
+  script:
+    - npm run lint
+    - |
+      # 使用构建产物启动服务器进行基本验证
+      # 检查是否有 standalone 输出，如果有则使用 node，否则使用 next start
+      if [ -f .next/standalone/server.js ]; then
+        echo "使用 standalone 模式启动..."
+        PORT=${APP_PORT} HOSTNAME=0.0.0.0 node .next/standalone/server.js &
+      else
+        echo "使用 next start 启动..."
+        PORT=${APP_PORT} npm run start:next &
+      fi
+      SERVER_PID=$!
+      echo "服务器进程 PID: $SERVER_PID"
+
+      # 等待服务器启动并验证进程状态
+      for i in $(seq 1 10); do
+        sleep 1
+        # 检查进程是否还在运行
+        if ! kill -0 $SERVER_PID 2>/dev/null; then
+          echo "❌ 服务器进程已退出"
+          wait $SERVER_PID 2>/dev/null || true
+          exit 1
+        fi
+        # 检查端口是否监听
+        if netstat -tlnp 2>/dev/null | grep -q ":${APP_PORT}" || \
+           ss -tlnp 2>/dev/null | grep -q ":${APP_PORT}"; then
+          echo "✓ 服务器启动成功，端口 ${APP_PORT} 已监听 (尝试 $i 次)"
+          break
+        fi
+        echo "等待服务器启动... ($i/10)"
+      done
+
+      # 验证进程和端口状态
+      if ! kill -0 $SERVER_PID 2>/dev/null; then
+        echo "❌ 服务器进程未运行"
+        exit 1
+      fi
+
+      if ! netstat -tlnp 2>/dev/null | grep -q ":${APP_PORT}" && \
+         ! ss -tlnp 2>/dev/null | grep -q ":${APP_PORT}"; then
+        echo "⚠️  警告: 端口 ${APP_PORT} 未监听，但进程仍在运行"
+      fi
+
+      echo "✅ 服务器启动验证通过"
+
+      # 清理
+      kill $SERVER_PID 2>/dev/null || true
+      wait $SERVER_PID 2>/dev/null || true
+  only:
+    - branches
+
+docker:build:
+  stage: docker-build
+  image: docker:24-dind
+  services:
+    - name: docker:24.0.5-dind
+      command:
+        - "--tls=false"
+        - "--host=tcp://0.0.0.0:2375"
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+    IMAGE_TAG_SUFFIX: "${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}"
+  needs: []  # Docker 构建不需要下载 build artifacts，使用 needs 替代 dependencies
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - |
+      IMAGE_TAG="${CI_REGISTRY_IMAGE}:${IMAGE_TAG_SUFFIX}"
+      LATEST_TAG="${CI_REGISTRY_IMAGE}:latest"
+      docker build --build-arg APP_PORT=${APP_PORT} -t $IMAGE_TAG -t $LATEST_TAG .
+      docker push $IMAGE_TAG
+      docker push $LATEST_TAG
+  only:
+    - main
+    - master
+    - develop
+
+deploy:development:
+  stage: deploy-development
+  image: alpine:latest
+  needs:
+    - job: docker:build
+      artifacts: false  # 部署不需要下载 build artifacts，只需要 Docker 镜像
+  before_script:
+    - apk add --no-cache openssh-client docker-cli curl sshpass 2>/dev/null || true
+    - mkdir -p ~/.ssh
+  script:
+    - |
+      IMAGE_TAG_SUFFIX="${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}"
+      IMAGE_TAG="${CI_REGISTRY_IMAGE}:${IMAGE_TAG_SUFFIX}"
+      LATEST_TAG="${CI_REGISTRY_IMAGE}:latest"
+
+      DEPLOY_CONTAINER_NAME="${CONTAINER_NAME:-fronted-old-app}"
+      DEPLOY_APP_PORT="${APP_PORT:-7079}"
+
+      if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$SSH_PASSWORD" ]; then
+        echo "❌ 缺少部署配置变量"
+        exit 1
+      fi
+
+      if [ ! -f scripts/deploy.sh ]; then
+        echo "❌ 错误: scripts/deploy.sh 文件不存在"
+        exit 1
+      fi
+
+      # 只部署到第一台服务器
+      HOSTS_LIST=$(echo "$DEPLOY_HOST" | tr ',' ' ')
+      USERS_LIST=$(echo "$DEPLOY_USER" | tr ',' ' ')
+      PASSWORDS_LIST=$(echo "$SSH_PASSWORD" | tr ',' ' ')
+      DEFAULT_USER=$(echo "$DEPLOY_USER" | cut -d',' -f1)
+
+      # 只取第一台服务器
+      FIRST_HOST=$(echo "$HOSTS_LIST" | cut -d' ' -f1)
+      FIRST_USER=$(echo "$USERS_LIST" | cut -d' ' -f1 2>/dev/null || echo "$DEFAULT_USER")
+      FIRST_PASSWORD=$(echo "$PASSWORDS_LIST" | cut -d' ' -f1)
+
+      echo "=========================================="
+      echo "🧪 部署到测试服务器: ${FIRST_USER}@${FIRST_HOST}"
+      echo "=========================================="
+      
+      export SSHPASS="$FIRST_PASSWORD"
+      SSH_CMD="sshpass -e ssh"
+      ssh-keyscan -H $FIRST_HOST >> ~/.ssh/known_hosts 2>/dev/null || true
+      
+      cat scripts/deploy.sh | $SSH_CMD \
+          -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null \
+          ${FIRST_USER}@${FIRST_HOST} \
+          "export CONTAINER_NAME='${DEPLOY_CONTAINER_NAME}' && \
+           export APP_PORT='${DEPLOY_APP_PORT}' && \
+           export IMAGE_TAG='${IMAGE_TAG}' && \
+           export LATEST_TAG='${LATEST_TAG}' && \
+           export CI_REGISTRY='${CI_REGISTRY}' && \
+           export CI_REGISTRY_IMAGE='${CI_REGISTRY_IMAGE}' && \
+           export CI_REGISTRY_USER='${CI_REGISTRY_USER}' && \
+           export CI_REGISTRY_PASSWORD='${CI_REGISTRY_PASSWORD}' && \
+           bash"
+  environment:
+    name: test
+    url: http://${DEPLOY_HOST}:${APP_PORT}
+  only:
+    - develop
+
+deploy:production:
+  stage: deploy-production
+  image: alpine:latest
+  needs:
+    - job: docker:build
+      artifacts: false  # 部署不需要下载 build artifacts，只需要 Docker 镜像
+  before_script:
+    - apk add --no-cache openssh-client docker-cli curl sshpass 2>/dev/null || true
+    - mkdir -p ~/.ssh
+  script:
+    - |
+      IMAGE_TAG_SUFFIX="${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}"
+      IMAGE_TAG="${CI_REGISTRY_IMAGE}:${IMAGE_TAG_SUFFIX}"
+      LATEST_TAG="${CI_REGISTRY_IMAGE}:latest"
+
+      DEPLOY_CONTAINER_NAME="${CONTAINER_NAME:-fronted-old-app}"
+      DEPLOY_APP_PORT="${APP_PORT:-7079}"
+
+      if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$SSH_PASSWORD" ]; then
+        echo "❌ 缺少部署配置变量"
+        exit 1
+      fi
+
+      if [ ! -f scripts/deploy.sh ]; then
+        echo "❌ 错误: scripts/deploy.sh 文件不存在"
+        exit 1
+      fi
+
+      HOSTS_LIST=$(echo "$DEPLOY_HOST" | tr ',' ' ')
+      USERS_LIST=$(echo "$DEPLOY_USER" | tr ',' ' ')
+      PASSWORDS_LIST=$(echo "$SSH_PASSWORD" | tr ',' ' ')
+      DEFAULT_USER=$(echo "$DEPLOY_USER" | cut -d',' -f1)
+
+      i=0
+      for HOST in $HOSTS_LIST; do
+        USER=$(echo "$USERS_LIST" | cut -d' ' -f$((i+1)) 2>/dev/null || echo "$DEFAULT_USER")
+        PASSWORD=$(echo "$PASSWORDS_LIST" | cut -d' ' -f$((i+1)))
+        
+        echo "=========================================="
+        echo "🚀 部署到服务器 $((i+1)): ${USER}@${HOST}"
+        echo "=========================================="
+        
+        export SSHPASS="$PASSWORD"
+        SSH_CMD="sshpass -e ssh"
+        ssh-keyscan -H $HOST >> ~/.ssh/known_hosts 2>/dev/null || true
+        
+        cat scripts/deploy.sh | $SSH_CMD \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            ${USER}@${HOST} \
+            "export CONTAINER_NAME='${DEPLOY_CONTAINER_NAME}' && \
+             export APP_PORT='${DEPLOY_APP_PORT}' && \
+             export IMAGE_TAG='${IMAGE_TAG}' && \
+             export LATEST_TAG='${LATEST_TAG}' && \
+             export CI_REGISTRY='${CI_REGISTRY}' && \
+             export CI_REGISTRY_IMAGE='${CI_REGISTRY_IMAGE}' && \
+             export CI_REGISTRY_USER='${CI_REGISTRY_USER}' && \
+             export CI_REGISTRY_PASSWORD='${CI_REGISTRY_PASSWORD}' && \
+             bash"
+        i=$((i+1))
+      done
+  environment:
+    name: production
+    url: http://${DEPLOY_HOST}:${APP_PORT}
+  only:
+    - main
+    - master
+

@@ -1,0 +1,39 @@
+#!/bin/sh
+. "$(dirname "$0")/_/husky.sh"
+
+echo "🔍 Running pre-commit checks..."
+
+echo ""
+echo "🎨 Checking code formatting..."
+npm run format:check || {
+  echo "❌ Code formatting check failed. Run 'npm run format' to fix."
+  exit 1
+}
+echo "✅ Code formatting check passed"
+
+echo ""
+echo "🔍 Running TypeScript type check..."
+npm run type-check || {
+  echo "❌ TypeScript type check failed. Fix the type errors above."
+  exit 1
+}
+echo "✅ TypeScript type check passed"
+
+echo ""
+echo "🔧 Running ESLint..."
+npm run lint || {
+  echo "❌ ESLint check failed. Run 'npm run lint:fix' to fix some issues."
+  exit 1
+}
+echo "✅ ESLint check passed"
+
+echo ""
+echo "📦 Running lint-staged..."
+npx lint-staged || {
+  echo "❌ lint-staged failed. Fix the issues above."
+  exit 1
+}
+echo "✅ lint-staged passed"
+
+echo ""
+echo "✅ All pre-commit checks passed!"
